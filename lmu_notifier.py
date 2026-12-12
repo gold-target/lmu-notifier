@@ -23,7 +23,9 @@ The webhook URL comes from the DISCORD_WEBHOOK_URL environment variable.
 """
 
 import argparse
+import html
 import json
+import re
 import os
 import sys
 import urllib.request
@@ -283,6 +285,177 @@ def check_news(config, state, webhook, dry_run):
     return posted
 
 
+# ---------------------------------------------------------------- official calendar
+
+BROWSER_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+              "(KHTML, like Gecko) Chrome/131.0 Safari/537.36")
+LINE_RE = re.compile(
+    r"w\s*/\s*c\.?\s*(\d{1,2})\s*/\s*(\d{1,2})(?:\s*/\s*(\d{2,4}))?\s*[–—\-:]\s*(.+)", re.I)
+DURATION_RE = re.compile(r"^(\d+(?:\.\d+)?\s*(?:hours?|hrs?|h)\b)\s*(?:of\s+)?(.*)$", re.I)
+CLASS_RE = re.compile(r"\b(?:WEC\s+|ELMS\s+)?(?:Hypercar|LMP2|LMP3|LMGT3|LMGTE|GTE|GT3)\b", re.I)
+LINK_RE = re.compile(r"""href=["'](https?://(?:www\.)?lemansultimate\.com/[^"'#?]*special-events?-calendar[^"'#?]*)["']""", re.I)
+
+
+def fetch_text(url):
+    req = urllib.request.Request(url, headers={"User-Agent": BROWSER_UA, "Accept": "text/html"})
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        return resp.read().decode("utf-8", errors="replace")
+
+
+def html_to_lines(page):
+    page = re.sub(r"(?is)<(script|style)\b.*?</\1>", " ", page)
+    page = re.sub(r"(?i)<br\s*/?>|</(p|div|h\d|li|tr|td)>", "\n", page)
+    page = html.unescape(re.sub(r"<[^>]+>", " ", page)).replace("\xa0", " ")
+    return [re.sub(r"\s+", " ", ln).strip() for ln in page.splitlines() if ln.strip()]
+
+
+MONTHS = {m: i for i, m in enumerate(
+    ["january", "february", "march", "april", "may", "june", "july",
+     "august", "september", "october", "november", "december"], 1)}
+
+
+def page_date(page, fallback):
+    """When the calendar page was last updated: its 'modified' tag, else the
+    latest written date in the page (e.g. 'UPDATED 15th October 2026')."""
+    m = re.search(r"""(?:article:modified_time|dateModified)["']?\s*(?:content=|:)\s*["'](\d{4}-\d{2}-\d{2})""", page)
+    if m:
+        return date.fromisoformat(m[1])
+    found = []
+    for d, mon, y in re.findall(r"\b(\d{1,2})(?:st|nd|rd|th)?\s+([A-Za-z]+)\s+(20\d\d)\b", page):
+        if mon.lower() in MONTHS:
+            try:
+                found.append(date(int(y), MONTHS[mon.lower()], int(d)))
+            except ValueError:
+                pass
+    return max(found) if found else fallback
+
+
+def guess_year(day, month, ref):
+    """Calendar lines have no year. Calendars list the coming months, so pick
+    the year that puts the date from about 4 months before to 8 months after
+    the page was updated."""
+    for y in (ref.year - 1, ref.year, ref.year + 1):
+        try:
+            d = date(y, month, day)
+        except ValueError:
+            continue
+        if -120 <= (d - ref).days <= 245:
+            return d
+    return None
+
+
+def parse_calendar_line(line, today):
+    m = LINE_RE.search(line)
+    if not m:
+        return None
+    day, month, year, rest = int(m[1]), int(m[2]), m[3], m[4].strip()
+    if year:
+        y = int(year) + (2000 if len(year) == 2 else 0)
+        try:
+            wc = date(y, month, day)
+        except ValueError:
+            return None
+    else:
+        wc = guess_year(day, month, today)
+    if not wc:
+        return None
+
+    duration = ""
+    dm = DURATION_RE.match(rest)
+    if dm:
+        duration, rest = dm[1].strip(), dm[2]
+    cm = CLASS_RE.search(rest)
+    track = (rest[:cm.start()] if cm else rest).strip(" –—-,/:")
+    track = re.sub(r"\s*special event\s*$", "", track, flags=re.I).strip(" –—-,/:") or "TBA"
+    classes = []
+    if cm:
+        classes = [c.strip(" .") for c in re.split(r",|/|&|\band\b", rest[cm.start():]) if c.strip(" .")]
+    if duration:
+        num = re.match(r"\d+(?:\.\d+)?", duration)[0]
+        duration = f"{num} Hour" + ("" if num == "1" else "s")
+
+    # Special Events run Friday to Sunday of the week given
+    fri = wc + timedelta(days=(4 - wc.weekday()) % 7)
+    return {
+        "id": f"se-{fri.isoformat()}",
+        "name": "LMU Special Event",
+        "duration": duration,
+        "track": track,
+        "classes": classes,
+        "weekend_start": fri.isoformat(),
+        "weekend_end": (fri + timedelta(days=2)).isoformat(),
+    }
+
+
+def calendar_pages(config):
+    """Newest calendar articles first: whatever the news page links to, then the
+    fixed fallback URLs from the config."""
+    urls = []
+    index = config.get("calendar_index_url", "https://lemansultimate.com/news/")
+    if index:
+        try:
+            for u in LINK_RE.findall(fetch_text(index)):
+                u = u.rstrip("/") + "/"
+                if u not in urls:
+                    urls.append(u)
+        except Exception as exc:
+            print(f"Couldn't read the news page: {exc}", file=sys.stderr)
+    fallback = config.get("calendar_urls",
+                          ["https://lemansultimate.com/special-events-calendar-q3-4-2026/"])
+    for u in fallback:
+        u = u.rstrip("/") + "/"
+        if u not in urls:
+            urls.append(u)
+    return urls[:5]
+
+
+def fetch_calendar_events(config, state):
+    """Returns (events, ok). ok is False if no calendar page could be read."""
+    if not config.get("auto_calendar", True):
+        return [], True
+    today = now_utc().date()
+    found, pages_read = {}, 0
+    for url in calendar_pages(config):
+        try:
+            page = fetch_text(url)
+        except Exception as exc:
+            print(f"Couldn't read {url}: {exc}", file=sys.stderr)
+            continue
+        pages_read += 1
+        ref = min(page_date(page, today), today)
+        for ln in html_to_lines(page):
+            ev = parse_calendar_line(ln, ref)
+            if ev and ev["weekend_start"] not in found:  # newest page wins
+                ev["link"] = url
+                found[ev["weekend_start"]] = ev
+    # healthy = the calendar was readable and still lists something upcoming
+    ok = pages_read > 0 and any(date.fromisoformat(e["weekend_end"]) >= today for e in found.values())
+    print(f"Calendar: read {pages_read} page(s), found {len(found)} event(s).")
+    return list(found.values()), ok
+
+
+def calendar_health(ok, config, state, webhook, dry_run):
+    """If the calendar can't be read for a week (e.g. the site changed), say so once."""
+    today = now_utc().date()
+    if ok:
+        state["calendar_last_ok"] = today.isoformat()
+        state.pop("calendar_warned", None)
+        return 0
+    last = state.setdefault("calendar_last_ok", today.isoformat())
+    if (config.get("warn_if_calendar_breaks", True)
+            and not state.get("calendar_warned")
+            and (today - date.fromisoformat(last)).days >= 7):
+        post_to_discord(webhook, {
+            "content": "⚠️ The LMU notifier hasn't found any upcoming Special Events on the official "
+                       "calendar for a week. Either none have been announced yet, or the Le Mans "
+                       "Ultimate website has changed and new events may be missed.",
+            "allowed_mentions": {"parse": []},
+        }, dry_run)
+        state["calendar_warned"] = True
+        return 1
+    return 0
+
+
 # ---------------------------------------------------------------- main
 
 def main():
@@ -296,27 +469,41 @@ def main():
     if data is None:
         sys.exit(f"Missing {EVENTS_FILE.name}")
     config = data.get("config", {})
-    events = [Event(e) for e in data.get("events", [])]
+    webhook = os.environ.get("DISCORD_WEBHOOK_URL", "")
+
+    if args.test:
+        if not webhook and not args.dry_run:
+            sys.exit("Set the DISCORD_WEBHOOK_URL environment variable (or use --dry-run).")
+        post_to_discord(webhook, {"content": "✅ LMU Special Events notifier is connected.",
+                                  "allowed_mentions": {"parse": []}}, args.dry_run)
+        return
+
+    state = load_json(STATE_FILE, {})
+
+    # Start from the official calendar; anything filled in by hand in events.json
+    # for the same weekend (other than blanks or "TBA") overrides it.
+    auto, calendar_ok = fetch_calendar_events(config, state)
+    merged = {a["weekend_start"]: a for a in auto}
+    for m in data.get("events", []):
+        base = dict(merged.get(m["weekend_start"], {}))
+        base.update({k: v for k, v in m.items() if v not in ("", [], None, "TBA")})
+        base.setdefault("track", "TBA")
+        merged[m["weekend_start"]] = base
+    events = sorted((Event(e) for e in merged.values()), key=lambda e: e.weekend_start)
 
     if args.list:
         now = now_utc()
         for ev in events:
             if now <= ev.ends:
                 slots = ", ".join(f"{s:%a %d %b %H:%M}Z" for s in ev.slots) or "times TBA"
-                print(f"{ev.weekend_start}  {ev.title()}  [{slots}]")
+                print(f"{ev.weekend_start}  {ev.title()}  [{', '.join(ev.classes)}]  [{slots}]")
         return
 
-    webhook = os.environ.get("DISCORD_WEBHOOK_URL", "")
     if not webhook and not args.dry_run:
         sys.exit("Set the DISCORD_WEBHOOK_URL environment variable (or use --dry-run).")
 
-    if args.test:
-        post_to_discord(webhook, {"content": "✅ LMU Special Events notifier is connected.",
-                                  "allowed_mentions": {"parse": []}}, args.dry_run)
-        return
-
-    state = load_json(STATE_FILE, {})
-    n = check_events(events, config, state, webhook, args.dry_run)
+    n = calendar_health(calendar_ok, config, state, webhook, args.dry_run)
+    n += check_events(events, config, state, webhook, args.dry_run)
     n += check_news(config, state, webhook, args.dry_run)
 
     # Keep-alive: GitHub switches off scheduled runs in public repos after
