@@ -1,0 +1,37 @@
+{
+  "config": {
+    "announce_days_before": 5,
+    "remind_minutes_before": 60,
+    "ping_role_id": "",
+    "news_feed_url": "https://lemansultimate.com/feed/",
+    "news_keywords": ["special event", "driver swap", "team event"]
+  },
+
+  "_how_to_add_an_event": {
+    "id": "unique-short-id (never change it once posted)",
+    "name": "Event name",
+    "duration": "6 Hours",
+    "track": "Track name, or TBA",
+    "classes": ["Hypercar", "LMGT3"],
+    "weekend_start": "YYYY-MM-DD (first day of racing)",
+    "weekend_end": "YYYY-MM-DD (last day of racing)",
+    "slots_utc": ["YYYY-MM-DDTHH:MM:00Z (each race start, in UTC)"],
+    "link": "optional URL to the announcement",
+    "notes": "optional extra text for the announcement"
+  },
+
+  "events": [
+    {
+      "id": "2026-12-6h-tba",
+      "name": "LMU Special Event",
+      "duration": "6 Hours",
+      "track": "TBA",
+      "classes": ["Hypercar", "WEC LMP2", "LMGT3"],
+      "weekend_start": "2026-12-18",
+      "weekend_end": "2026-12-20",
+      "slots_utc": [],
+      "link": "https://lemansultimate.com/special-events-calendar-q3-4-2026/",
+      "notes": "Team event with driver swaps. Track and time slots still to be confirmed."
+    }
+  ]
+}
