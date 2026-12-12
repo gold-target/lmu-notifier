@@ -318,6 +318,15 @@ def main():
     state = load_json(STATE_FILE, {})
     n = check_events(events, config, state, webhook, args.dry_run)
     n += check_news(config, state, webhook, args.dry_run)
+
+    # Keep-alive: GitHub switches off scheduled runs in public repos after
+    # 60 days without a commit. Touching state.json every 30 days makes the
+    # workflow commit it, which counts as activity.
+    today = now_utc().date()
+    last = state.get("keepalive")
+    if not last or (today - date.fromisoformat(last)).days >= 30:
+        state["keepalive"] = today.isoformat()
+
     if not args.dry_run:
         save_json(STATE_FILE, state)
     print(f"Done: {n} message(s) {'would be ' if args.dry_run else ''}posted.")
