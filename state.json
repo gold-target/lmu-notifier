@@ -1,5 +1,7 @@
 {
-  "sent": [],
+  "sent": [
+    "se-2026-12-18:announce"
+  ],
   "seen_news": [
     "https://lemansultimate.com/?p=4082",
     "https://lemansultimate.com/?p=4245",
@@ -12,6 +14,6 @@
     "https://lemansultimate.com/?p=4414",
     "https://lemansultimate.com/?p=4427"
   ],
-  "calendar_last_ok": "2026-12-12",
+  "calendar_last_ok": "2026-12-13",
   "keepalive": "2026-12-12"
 }
